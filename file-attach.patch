@@ -1,0 +1,600 @@
+diff -ruN a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md	2026-12-05 01:36:42.891751760 +0000
++++ b/CHANGELOG.md	2026-12-05 01:36:42.888373970 +0000
+@@ -4,6 +4,16 @@
+ [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
+ Semantic Versioning.
+ 
++## [Unreleased]
++
++### Added
++
++- **Android: attach text files to a message.** The composer's **+** menu has a **File** entry that opens the
++  system file picker (no storage permission). A text file (source, notes, CSV, JSON; up to 2 MB, six to a
++  message) goes ahead of the words as text between two marker lines, cut to half the loaded model's context
++  when it is longer; the message shows it as a chip. Binary files are refused by their bytes. Rules and tests:
++  `TextAttachments` (`chat/`) and `TextAttachmentsTest`.
++
+ ## [0.52.0] - 2026-12-04
+ 
+ ### Added
+diff -ruN a/examples/android/app/src/main/java/io/bigmoeonedge/app/chat/TextAttachments.kt b/examples/android/app/src/main/java/io/bigmoeonedge/app/chat/TextAttachments.kt
+--- a/examples/android/app/src/main/java/io/bigmoeonedge/app/chat/TextAttachments.kt	1970-01-01 00:00:00.000000000 +0000
++++ b/examples/android/app/src/main/java/io/bigmoeonedge/app/chat/TextAttachments.kt	2026-12-05 01:36:42.863675639 +0000
+@@ -0,0 +1,145 @@
++package io.bigmoeonedge.app.chat
++
++/**
++ * Text files that go with a message. The server's chat takes a message as text and images, so a
++ * file travels as text: its words, between two marker lines, ahead of what the person wrote. The
++ * transcript reads the markers back ([split]) so a message shows its files as chips and not as a
++ * wall of text. Pure, so the rules are tested without Android; the screen does the picking and
++ * the reading, and asks here before it attaches.
++ */
++object TextAttachments {
++    /** How many files one message carries at most. */
++    const val MAX_FILES = 6
++
++    /** The most of a file that is read: past this it is refused without being read whole. */
++    const val MAX_BYTES = 2L * 1024 * 1024
++
++    /** What the files of one message may take when the context is not known, in characters. */
++    const val DEFAULT_BUDGET_CHARS = 40_000
++
++    /** Never less than this, so a small context still takes a short note. */
++    private const val MIN_BUDGET_CHARS = 4_000
++
++    /** About this many characters to a token, taken low so the files do not crowd out the answer. */
++    private const val CHARS_PER_TOKEN = 3
++
++    private const val BEGIN = "----- BEGIN ATTACHED FILE: "
++    private const val END = "----- END ATTACHED FILE: "
++    private const val TAIL = " -----"
++
++    /** A file read from the device: its [name] and its [text], [cut] characters short of the whole. */
++    data class Attached(val name: String, val text: String, val cut: Int = 0)
++
++    /** A file as a message shows it: its name and how many characters it carries. */
++    data class FileRef(val name: String, val chars: Int)
++
++    /** A message taken apart: the [files] it carries and the [body], what the person wrote. */
++    data class Parsed(val files: List<FileRef>, val body: String)
++
++    /**
++     * Why a file cannot be attached, null when it can. [count] is how many are attached already;
++     * [bytes] is what was read, up to [MAX_BYTES] + 1, or null when it could not be read.
++     */
++    fun accept(name: String, bytes: ByteArray?, count: Int): String? = when {
++        bytes == null -> "$name could not be read"
++        count >= MAX_FILES -> "At most $MAX_FILES files go in one message"
++        bytes.size > MAX_BYTES -> "$name is larger than ${MAX_BYTES / (1024 * 1024)} MB"
++        bytes.isEmpty() -> "$name is empty"
++        looksBinary(bytes) -> "$name is not a text file"
++        else -> null
++    }
++
++    /** A file's bytes as text: UTF-8, a byte-order mark dropped, line ends left as they are. */
++    fun decode(bytes: ByteArray): String {
++        val s = String(bytes, Charsets.UTF_8)
++        return if (s.startsWith("\uFEFF")) s.substring(1) else s
++    }
++
++    /**
++     * Whether the bytes are not text: a zero byte anywhere in the first 8 KB, or more than one
++     * character in a hundred that UTF-8 could not read. Plain text, source, CSV and JSON pass; a
++     * PDF, an archive, an image and a document of a word processor do not.
++     */
++    fun looksBinary(bytes: ByteArray): Boolean {
++        val head = if (bytes.size > 8192) bytes.copyOf(8192) else bytes
++        if (head.any { it == 0.toByte() }) return true
++        val s = String(head, Charsets.UTF_8)
++        if (s.isEmpty()) return false
++        // The head may end inside a character; one replacement at its end is not evidence.
++        val bad = s.count { it == '\uFFFD' } - if (bytes.size > head.size && s.endsWith("\uFFFD")) 1 else 0
++        return bad * 100 > s.length
++    }
++
++    /**
++     * What the files of one message may take, in characters, of a context of [nCtx] tokens (0 when
++     * unknown): half of it, since the question, the earlier turns and the answer share the rest.
++     */
++    fun budgetChars(nCtx: Int): Int =
++        if (nCtx <= 0) DEFAULT_BUDGET_CHARS
++        else (nCtx / 2 * CHARS_PER_TOKEN).coerceAtLeast(MIN_BUDGET_CHARS)
++
++    /**
++     * The files cut to fit [budget] characters between them: each takes an equal share, and a
++     * file shorter than its share gives the rest to the others. A file that is cut says so.
++     */
++    fun fit(files: List<Attached>, budget: Int): List<Attached> {
++        if (files.isEmpty()) return files
++        val whole = files.map { it.text.length + it.cut }
++        val shares = IntArray(files.size) { Int.MAX_VALUE }
++        var left = budget.coerceAtLeast(0)
++        val open = files.indices.toMutableList()
++        // Water-filling: the short files keep all of theirs, the long ones split what is left.
++        while (open.isNotEmpty()) {
++            val even = left / open.size
++            val small = open.filter { files[it].text.length <= even }
++            if (small.isEmpty()) {
++                open.forEach { shares[it] = even }
++                break
++            }
++            small.forEach { left -= files[it].text.length; open.remove(it) }
++        }
++        return files.mapIndexed { i, f ->
++            val keep = minOf(f.text.length, shares[i])
++            if (keep >= f.text.length) f
++            else f.copy(text = f.text.substring(0, keep).trimEnd(), cut = whole[i] - keep)
++        }
++    }
++
++    /** The message as it is sent: the files, each between its markers, then [prompt]. */
++    fun compose(prompt: String, files: List<Attached>): String {
++        if (files.isEmpty()) return prompt
++        val sb = StringBuilder()
++        for (f in files) {
++            val name = clean(f.name)
++            sb.append(BEGIN).append(name).append(TAIL).append('\n')
++            sb.append(f.text)
++            if (!f.text.endsWith("\n")) sb.append('\n')
++            if (f.cut > 0) sb.append("[... ").append(f.cut).append(" more characters of this file were not sent]\n")
++            sb.append(END).append(name).append(TAIL).append("\n\n")
++        }
++        return sb.append(prompt).toString().trimEnd()
++    }
++
++    /** A message's files and the words the person wrote, read back from [text]; no files, no change. */
++    fun split(text: String): Parsed {
++        if (!text.startsWith(BEGIN)) return Parsed(emptyList(), text)
++        val refs = mutableListOf<FileRef>()
++        var at = 0
++        while (text.startsWith(BEGIN, at)) {
++            val nameEnd = text.indexOf(TAIL + "\n", at + BEGIN.length)
++            if (nameEnd < 0) break
++            val name = text.substring(at + BEGIN.length, nameEnd)
++            val bodyStart = nameEnd + TAIL.length + 1
++            val closing = "\n" + END + name + TAIL
++            val close = text.indexOf(closing, bodyStart)
++            if (close < 0) break
++            refs += FileRef(name, close - bodyStart)
++            at = close + closing.length
++            while (at < text.length && text[at] == '\n') at++
++        }
++        return if (refs.isEmpty()) Parsed(emptyList(), text) else Parsed(refs, text.substring(at))
++    }
++
++    /** A name on one line, so it cannot break the markers. */
++    private fun clean(name: String): String = name.replace('\n', ' ').replace('\r', ' ').trim().ifEmpty { "file" }
++}
+diff -ruN a/examples/android/app/src/main/java/io/bigmoeonedge/app/data/Conversations.kt b/examples/android/app/src/main/java/io/bigmoeonedge/app/data/Conversations.kt
+--- a/examples/android/app/src/main/java/io/bigmoeonedge/app/data/Conversations.kt	2026-12-05 01:36:42.868759017 +0000
++++ b/examples/android/app/src/main/java/io/bigmoeonedge/app/data/Conversations.kt	2026-12-05 01:36:42.866113616 +0000
+@@ -69,7 +69,9 @@
+ 
+         /** A title from the first thing the user said: the first line, cut to fit a list row. */
+         fun titleFor(firstUserText: String): String {
+-            val line = firstUserText.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: "New chat"
++            val parsed = io.bigmoeonedge.app.chat.TextAttachments.split(firstUserText)
++            val said = if (parsed.files.isEmpty()) firstUserText else parsed.body.ifBlank { parsed.files.first().name }
++            val line = said.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: "New chat"
+             return if (line.length <= 48) line else line.take(47).trimEnd() + "…"
+         }
+     }
+diff -ruN a/examples/android/app/src/main/java/io/bigmoeonedge/app/ui/ChatItems.kt b/examples/android/app/src/main/java/io/bigmoeonedge/app/ui/ChatItems.kt
+--- a/examples/android/app/src/main/java/io/bigmoeonedge/app/ui/ChatItems.kt	2026-12-05 01:36:42.873635592 +0000
++++ b/examples/android/app/src/main/java/io/bigmoeonedge/app/ui/ChatItems.kt	2026-12-05 01:36:42.871287909 +0000
+@@ -24,9 +24,13 @@
+ import androidx.compose.ui.text.AnnotatedString
+ import androidx.compose.ui.text.font.FontWeight
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import androidx.compose.ui.res.painterResource
++import androidx.compose.ui.text.style.TextOverflow
+ import androidx.compose.ui.unit.dp
++import io.bigmoeonedge.app.R
+ import io.bigmoeonedge.app.chat.Chat
+ import io.bigmoeonedge.app.chat.ChatItem
++import io.bigmoeonedge.app.chat.TextAttachments
+ import io.bigmoeonedge.app.chat.TurnFigures
+ import io.bigmoeonedge.app.chat.TurnSummary
+ import io.bigmoeonedge.app.chat.Words
+@@ -68,6 +72,10 @@
+     val clipboard = LocalClipboardManager.current
+     var menu by remember { mutableStateOf(false) }
+     var editing by remember { mutableStateOf(false) }
++    // A message that carries files: the files show as chips and the words as the person wrote them.
++    // An edit changes the words; the files go again as they were (their text stays in [filesPart]).
++    val parsed = remember(item.text) { TextAttachments.split(item.text) }
++    val filesPart = item.text.removeSuffix(parsed.body)
+     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+         Box {
+             Surface(
+@@ -80,28 +88,43 @@
+                             item.images.forEach { src -> ImageThumb(src, MessageThumb) }
+                         }
+                     }
+-                    if (item.text.isNotEmpty()) Text(item.text, style = MaterialTheme.typography.bodyLarge, color = tokens.onShell)
++                    if (parsed.files.isNotEmpty()) {
++                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
++                            parsed.files.forEach { f ->
++                                Surface(color = tokens.shell, contentColor = tokens.onShell, shape = Corner) {
++                                    Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
++                                        Icon(painterResource(R.drawable.ic_description), null, Modifier.size(14.dp))
++                                        Text(
++                                            f.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
++                                            style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(start = 4.dp).widthIn(max = 200.dp),
++                                        )
++                                    }
++                                }
++                            }
++                        }
++                    }
++                    if (parsed.body.isNotEmpty()) Text(parsed.body, style = MaterialTheme.typography.bodyLarge, color = tokens.onShell)
+                 }
+             }
+             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                 // Copy copies the words: an item of images alone has none to copy.
+                 if (item.text.isNotEmpty()) {
+-                    DropdownMenuItem(text = { Text("Copy") }, onClick = { clipboard.setText(AnnotatedString(item.text)); menu = false })
++                    DropdownMenuItem(text = { Text("Copy") }, onClick = { clipboard.setText(AnnotatedString(parsed.body.ifEmpty { item.text })); menu = false })
+                 }
+                 DropdownMenuItem(text = { Text("Edit and send again") }, enabled = editable, onClick = { editing = true; menu = false })
+             }
+         }
+     }
+     if (editing) {
+-        var text by remember(item.id) { mutableStateOf(item.text) }
++        var text by remember(item.id) { mutableStateOf(parsed.body) }
+         AlertDialog(
+             onDismissRequest = { editing = false },
+             title = { Text("Edit and send again") },
+             text = {
+                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                     Text(
+-                        if (item.images.isEmpty()) "Everything after this message is dropped, then the edited one is sent."
+-                        else "Everything after this message is dropped, then the edited one is sent, with the same images.",
++                        if (item.images.isEmpty() && parsed.files.isEmpty()) "Everything after this message is dropped, then the edited one is sent."
++                        else "Everything after this message is dropped, then the edited one is sent, with the same ${if (parsed.files.isNotEmpty()) "files" else "images"}.",
+                         style = MaterialTheme.typography.bodySmall, color = tokens.muted,
+                     )
+                     OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 8)
+@@ -109,8 +132,8 @@
+             },
+             confirmButton = {
+                 TextButton(
+-                    onClick = { Chat.editAndResend(item.id, text, item.images); editing = false },
+-                    enabled = text.isNotBlank() || item.images.isNotEmpty(),
++                    onClick = { Chat.editAndResend(item.id, filesPart + text, item.images); editing = false },
++                    enabled = text.isNotBlank() || item.images.isNotEmpty() || parsed.files.isNotEmpty(),
+                 ) { Text("Send") }
+             },
+             dismissButton = { TextButton(onClick = { editing = false }) { Text("Cancel") } },
+diff -ruN a/examples/android/app/src/main/java/io/bigmoeonedge/app/ui/ChatScreen.kt b/examples/android/app/src/main/java/io/bigmoeonedge/app/ui/ChatScreen.kt
+--- a/examples/android/app/src/main/java/io/bigmoeonedge/app/ui/ChatScreen.kt	2026-12-05 01:36:42.879108693 +0000
++++ b/examples/android/app/src/main/java/io/bigmoeonedge/app/ui/ChatScreen.kt	2026-12-05 01:36:42.876301409 +0000
+@@ -2,6 +2,7 @@
+ 
+ import android.content.ActivityNotFoundException
+ import android.net.Uri
++import android.provider.OpenableColumns
+ import androidx.activity.compose.rememberLauncherForActivityResult
+ import androidx.activity.result.PickVisualMediaRequest
+ import androidx.activity.result.contract.ActivityResultContracts
+@@ -55,6 +56,7 @@
+ import io.bigmoeonedge.app.chat.ItemReducer
+ import io.bigmoeonedge.app.chat.ConversationStatus
+ import io.bigmoeonedge.app.chat.Prefill
++import io.bigmoeonedge.app.chat.TextAttachments
+ import io.bigmoeonedge.app.chat.Words
+ import io.bigmoeonedge.app.engine.ApiException
+ import io.bigmoeonedge.app.engine.Decide
+@@ -512,6 +514,11 @@
+     // across a process death: a few photos are more than a saved state may hold.
+     var images by remember { mutableStateOf(listOf<String>()) }
+     var imageError by remember { mutableStateOf("") }
++    // The text files going with the next message, read in full (up to the size limit) and cut to the
++    // model's context only when the message is sent. Not saved across a process death, like the images.
++    var files by remember { mutableStateOf(listOf<TextAttachments.Attached>()) }
++    var fileError by remember { mutableStateOf("") }
++    val fileBudget = TextAttachments.budgetChars(engine.info?.model?.nCtx ?: 0)
+     // Where the camera writes: kept across the camera activity, which may have this one killed meanwhile.
+     var cameraUri by rememberSaveable { mutableStateOf<String?>(null) }
+ 
+@@ -545,6 +552,33 @@
+         }
+     }
+ 
++    // Files are read off the main thread too. Any type may be picked (code has no one MIME type); what is
++    // not text is refused by its bytes (TextAttachments.accept), and the first reason stays on screen.
++    fun attachFiles(uris: List<Uri>) {
++        if (uris.isEmpty()) return
++        scope.launch {
++            fileError = ""
++            for (uri in uris) {
++                val (name, bytes) = withContext(Dispatchers.IO) {
++                    val label = runCatching {
++                        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
++                            if (c.moveToFirst()) c.getString(0) else null
++                        }
++                    }.getOrNull() ?: uri.lastPathSegment ?: "file"
++                    val read = runCatching { ctx.contentResolver.openInputStream(uri)?.use { readUpTo(it, TextAttachments.MAX_BYTES + 1) } }.getOrNull()
++                    label to read
++                }
++                val why = TextAttachments.accept(name, bytes, files.size)
++                if (why != null) {
++                    if (fileError.isEmpty()) fileError = why
++                    continue
++                }
++                files = files + TextAttachments.Attached(name, TextAttachments.decode(bytes!!))
++            }
++        }
++    }
++    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> attachFiles(uris) }
++
+     // The system photo picker: several at once, image types only, and no storage permission.
+     val pickImages = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(ImageAttachments.MAX_IMAGES)) { uris ->
+         attach(uris)
+@@ -583,6 +617,34 @@
+                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 8.dp), minLines = 2, maxLines = 6,
+                 )
+             }
++            if (files.isNotEmpty()) {
++                Row(
++                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(top = 8.dp),
++                    horizontalArrangement = Arrangement.spacedBy(8.dp),
++                ) {
++                    files.forEachIndexed { i, f ->
++                        Surface(color = tokens.surface2, shape = Corner, border = BorderStroke(1.dp, tokens.edge)) {
++                            Row(Modifier.padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
++                                Icon(painterResource(R.drawable.ic_description), null, Modifier.size(16.dp), tint = tokens.muted)
++                                Text(
++                                    f.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
++                                    style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 6.dp).widthIn(max = 160.dp),
++                                )
++                                IconButton(onClick = { files = files.filterIndexed { k, _ -> k != i } }, modifier = Modifier.size(32.dp)) {
++                                    Icon(Icons.Filled.Close, contentDescription = "Remove ${f.name}", Modifier.size(14.dp))
++                                }
++                            }
++                        }
++                    }
++                }
++                if (files.sumOf { it.text.length } > fileBudget) {
++                    Text(
++                        "Long files are shortened to fit the model's context when sent.",
++                        style = MaterialTheme.typography.bodySmall, color = tokens.muted,
++                        modifier = Modifier.padding(horizontal = 16.dp).padding(top = 4.dp),
++                    )
++                }
++            }
+             if (images.isNotEmpty()) {
+                 Row(
+                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(top = 8.dp),
+@@ -604,6 +666,9 @@
+             if (engine.loading) {
+                 Text(Words.COMPOSER_LOADING, style = MaterialTheme.typography.bodySmall, color = tokens.muted, modifier = Modifier.padding(horizontal = 16.dp).padding(top = 8.dp))
+             }
++            if (fileError.isNotEmpty()) {
++                Text(fileError, color = tokens.err, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp).padding(top = 6.dp))
++            }
+             if (imageError.isNotEmpty()) {
+                 Text(imageError, color = tokens.err, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp).padding(top = 6.dp))
+             }
+@@ -650,6 +715,12 @@
+                         )
+                         HorizontalDivider(color = tokens.line)
+                         DropdownMenuItem(
++                            text = { Text("File") },
++                            leadingIcon = { Icon(painterResource(R.drawable.ic_description), null) },
++                            enabled = !choose,
++                            onClick = { more = false; pickFiles.launch(arrayOf("*/*")) },
++                        )
++                        DropdownMenuItem(
+                             text = { Text("Image") },
+                             leadingIcon = { Icon(painterResource(R.drawable.ic_image), null) },
+                             enabled = imageWhy == null,
+@@ -684,22 +755,28 @@
+                                 Decisions.choose(prompt, options)
+                                 prompt = ""
+                             } else {
+-                                val text = prompt
++                                val typed = prompt
++                                val attachedFiles = files
++                                // The files go ahead of the words, cut to what the model's context can hold.
++                                val text = TextAttachments.compose(typed, TextAttachments.fit(attachedFiles, fileBudget))
+                                 val attached = images
+                                 prompt = ""
+                                 images = emptyList()
+                                 imageError = ""
++                                files = emptyList()
++                                fileError = ""
+                                 // Not taken: what was to go comes back, and the error card says why.
+                                 // The store answers from its own thread; the screen's state is written on Main.
+                                 Chat.send(text, attached) { ok ->
+                                     if (!ok) scope.launch {
+-                                        prompt = text
++                                        prompt = typed
+                                         images = attached
++                                        files = attachedFiles
+                                     }
+                                 }
+                             }
+                         },
+-                        enabled = (prompt.isNotBlank() || (images.isNotEmpty() && !choose)) && engine.serverUp && !chat.sending &&
++                        enabled = (prompt.isNotBlank() || ((images.isNotEmpty() || files.isNotEmpty()) && !choose)) && engine.serverUp && !chat.sending &&
+                             decision?.running != true && (!choose || options.size >= 2),
+                     ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = if (choose) "Choose" else "Send") }
+                 }
+diff -ruN a/examples/android/app/src/main/res/drawable/ic_description.xml b/examples/android/app/src/main/res/drawable/ic_description.xml
+--- a/examples/android/app/src/main/res/drawable/ic_description.xml	1970-01-01 00:00:00.000000000 +0000
++++ b/examples/android/app/src/main/res/drawable/ic_description.xml	2026-12-05 01:36:42.882028136 +0000
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Material "description", 24dp: the composer's File entry and a file's chip. Drawn white and tinted
++     by Compose's Icon with the surrounding text colour. -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M14,2H6c-1.1,0 -1.99,0.9 -1.99,2L4,20c0,1.1 0.89,2 1.99,2H18c1.1,0 2,-0.9 2,-2V8l-6,-6zM16,18H8v-2h8v2zM16,14H8v-2h8v2zM13,9V3.5L18.5,9H13z" />
++</vector>
+diff -ruN a/examples/android/app/src/test/java/io/bigmoeonedge/app/TextAttachmentsTest.kt b/examples/android/app/src/test/java/io/bigmoeonedge/app/TextAttachmentsTest.kt
+--- a/examples/android/app/src/test/java/io/bigmoeonedge/app/TextAttachmentsTest.kt	1970-01-01 00:00:00.000000000 +0000
++++ b/examples/android/app/src/test/java/io/bigmoeonedge/app/TextAttachmentsTest.kt	2026-12-05 01:36:42.885218028 +0000
+@@ -0,0 +1,154 @@
++package io.bigmoeonedge.app
++
++import io.bigmoeonedge.app.chat.TextAttachments
++import io.bigmoeonedge.app.chat.TextAttachments.Attached
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/** Text files with a message: what is accepted, how they are cut to fit, and the message they make. */
++class TextAttachmentsTest {
++    private fun bytes(s: String) = s.toByteArray(Charsets.UTF_8)
++
++    // ── what is accepted ──
++
++    @Test
++    fun plainTextSourceAndJsonAreAccepted() {
++        assertNull(TextAttachments.accept("a.txt", bytes("hello\nworld"), 0))
++        assertNull(TextAttachments.accept("Main.kt", bytes("fun main() { println(\"héllo\") }"), 2))
++        assertNull(TextAttachments.accept("d.json", bytes("{\"a\":[1,2,3]}"), 0))
++    }
++
++    @Test
++    fun aBinaryFileIsRefused() {
++        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D)
++        assertEquals("a.png is not a text file", TextAttachments.accept("a.png", png, 0))
++        val pdf = bytes("%PDF-1.7\n") + ByteArray(40) { (0x80 + it).toByte() }
++        assertTrue(TextAttachments.looksBinary(pdf))
++    }
++
++    @Test
++    fun anEmptyOrUnreadableOrOversizedFileIsRefused() {
++        assertEquals("e.txt is empty", TextAttachments.accept("e.txt", ByteArray(0), 0))
++        assertEquals("x.txt could not be read", TextAttachments.accept("x.txt", null, 0))
++        val big = ByteArray((TextAttachments.MAX_BYTES + 1).toInt()) { 'a'.code.toByte() }
++        assertEquals("big.txt is larger than 2 MB", TextAttachments.accept("big.txt", big, 0))
++    }
++
++    @Test
++    fun theCountLimitIsChecked() {
++        assertEquals(
++            "At most ${TextAttachments.MAX_FILES} files go in one message",
++            TextAttachments.accept("a.txt", bytes("hi"), TextAttachments.MAX_FILES),
++        )
++    }
++
++    @Test
++    fun aMultibyteCharacterCutAtTheEndOfTheHeadIsNotTakenForBinary() {
++        // 'é' is two bytes; put one across the 8192-byte boundary.
++        val b = ByteArray(8191) { 'a'.code.toByte() } + bytes("é") + ByteArray(100) { 'b'.code.toByte() }
++        assertFalse(TextAttachments.looksBinary(b))
++    }
++
++    @Test
++    fun aByteOrderMarkIsDropped() {
++        assertEquals("hi", TextAttachments.decode(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + bytes("hi")))
++        assertEquals("hi", TextAttachments.decode(bytes("hi")))
++    }
++
++    // ── the context budget ──
++
++    @Test
++    fun theBudgetIsHalfTheContextAtThreeCharactersATokenWithAFloor() {
++        assertEquals(TextAttachments.DEFAULT_BUDGET_CHARS, TextAttachments.budgetChars(0))
++        assertEquals(12_288, TextAttachments.budgetChars(8192))
++        assertEquals(4_000, TextAttachments.budgetChars(512))
++    }
++
++    @Test
++    fun filesUnderTheBudgetAreLeftAsTheyAre() {
++        val files = listOf(Attached("a.txt", "x".repeat(100)), Attached("b.txt", "y".repeat(200)))
++        assertEquals(files, TextAttachments.fit(files, 1_000))
++    }
++
++    @Test
++    fun aLongFileIsCutAndSaysHowMuchWasLeftOut() {
++        val out = TextAttachments.fit(listOf(Attached("a.txt", "x".repeat(1_000))), 400)
++        assertEquals(400, out[0].text.length)
++        assertEquals(600, out[0].cut)
++    }
++
++    @Test
++    fun aShortFileGivesItsUnusedShareToALongOne() {
++        val out = TextAttachments.fit(listOf(Attached("short.txt", "s".repeat(100)), Attached("long.txt", "l".repeat(5_000))), 1_000)
++        assertEquals(100, out[0].text.length)
++        assertEquals(0, out[0].cut)
++        assertEquals(900, out[1].text.length)
++        assertEquals(4_100, out[1].cut)
++    }
++
++    @Test
++    fun twoLongFilesShareTheBudgetEvenly() {
++        val out = TextAttachments.fit(listOf(Attached("a", "a".repeat(5_000)), Attached("b", "b".repeat(9_000))), 1_000)
++        assertEquals(500, out[0].text.length)
++        assertEquals(500, out[1].text.length)
++    }
++
++    // ── the message ──
++
++    @Test
++    fun aMessageWithoutFilesIsThePromptUnchanged() {
++        assertEquals("hi there", TextAttachments.compose("hi there", emptyList()))
++        val parsed = TextAttachments.split("hi there")
++        assertTrue(parsed.files.isEmpty())
++        assertEquals("hi there", parsed.body)
++    }
++
++    @Test
++    fun filesComeBeforeThePromptAndReadBackAsTheyWentIn() {
++        val msg = TextAttachments.compose(
++            "Summarise these.",
++            listOf(Attached("notes.txt", "line one\nline two\n"), Attached("data.csv", "a,b\n1,2")),
++        )
++        assertTrue(msg.startsWith("----- BEGIN ATTACHED FILE: notes.txt -----\nline one\nline two\n"))
++        assertTrue(msg.endsWith("\n\nSummarise these."))
++
++        val parsed = TextAttachments.split(msg)
++        assertEquals(listOf("notes.txt", "data.csv"), parsed.files.map { it.name })
++        assertEquals(listOf(17, 7), parsed.files.map { it.chars })
++        assertEquals("Summarise these.", parsed.body)
++    }
++
++    @Test
++    fun aCutFileSaysSoInsideItsMarkers() {
++        val cut = TextAttachments.fit(listOf(Attached("big.txt", "z".repeat(2_000))), 500)
++        val msg = TextAttachments.compose("q", cut)
++        assertTrue(msg.contains("[... 1500 more characters of this file were not sent]"))
++        assertEquals("q", TextAttachments.split(msg).body)
++    }
++
++    @Test
++    fun aNameWithALineBreakCannotBreakTheMarkers() {
++        val msg = TextAttachments.compose("q", listOf(Attached("a\nb.txt", "hi")))
++        val parsed = TextAttachments.split(msg)
++        assertEquals(listOf("a b.txt"), parsed.files.map { it.name })
++        assertEquals("q", parsed.body)
++    }
++
++    @Test
++    fun anEmptyPromptLeavesJustTheFile() {
++        val parsed = TextAttachments.split(TextAttachments.compose("", listOf(Attached("a.txt", "hello"))))
++        assertEquals(1, parsed.files.size)
++        assertEquals("", parsed.body)
++    }
++
++    @Test
++    fun textThatOnlyLooksLikeAMarkerIsLeftAlone() {
++        val odd = "----- BEGIN ATTACHED FILE: x -----\nno end marker here"
++        val parsed = TextAttachments.split(odd)
++        assertTrue(parsed.files.isEmpty())
++        assertEquals(odd, parsed.body)
++    }
++}
